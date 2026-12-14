@@ -106,7 +106,9 @@
       gl.bindFramebuffer(gl.FRAMEBUFFER, velA.fbo);
       gl.readPixels(0, 0, gw, gh, gl.RGBA, gl.FLOAT, flowBuf);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      flowOK = true;
+      var acc = 0, cnt = 0;
+      for (var q = 0; q < gw * gh; q += 37) { acc += Math.abs(flowBuf[q * 4]); cnt++; }
+      flowOK = (acc / Math.max(1, cnt)) > 1.0;   // 全零说明读不到，改用兜底
     } catch (e) {
       flowOK = false;
     }
@@ -200,7 +202,8 @@
       ptr.speed = 0;
     }
     var damp = Math.exp(-5.5 * dt);
-    var R = GUST_R * (ptr.touch ? 1.3 : 1) * SCALE;
+    var K = (W < 700) ? 0.3 : 1;
+    var R = GUST_R * (ptr.touch ? 1.3 : 1) * SCALE * K;
     var boost = ptr.touch ? 1.2 : 1;
     var R2 = R * R;
 
@@ -609,7 +612,9 @@
     var tries = 0;
     while (BARRIERS.length < 4 && tries < 500) {
       tries++;
-      var b = { x: 0.08 + Math.random() * 0.26, y: 0.10 + Math.random() * 0.80, r: 0.05 * (0.5 + Math.random() * 3.5) };
+      var stoneK = (W < 700) ? 0.4 : 1;
+      var b = { x: 0.08 + Math.random() * 0.26, y: 0.10 + Math.random() * 0.80,
+                r: 0.05 * (0.5 + Math.random() * 3.5) * stoneK };
       var ok = true;
       for (var i2 = 0; i2 < BARRIERS.length; i2++) {
         var o = BARRIERS[i2];
@@ -923,6 +928,20 @@
 
   // 手机：别让浏览器抢手势
   document.addEventListener('touchmove', function (e) { if (e.cancelable) e.preventDefault(); }, { passive: false });
+
+  // ?debug：右上角显示运行状态，用来看手机上水为什么没出来
+  var dbgEl = null;
+  if (/debug/.test(location.search)) {
+    dbgEl = document.createElement('div');
+    dbgEl.style.cssText = 'position:fixed;right:6px;top:6px;z-index:9;font:11px monospace;color:#444;background:#fff8;padding:2px 4px;border-radius:3px';
+    document.body.appendChild(dbgEl);
+    setInterval(function () {
+      dbgEl.textContent = 'webgl:' + (FL_OK ? 'ok' : 'fail') +
+        ' flow:' + (flowOK ? 'ok' : 'fallback') +
+        ' grid:' + gw + 'x' + gh +
+        ' petals:' + petals.length;
+    }, 800);
+  }
 
   // ================= 启动 =================
   resize();
