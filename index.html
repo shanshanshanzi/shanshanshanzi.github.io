@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>
-  html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; background: #fbfaf8; }
+  html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; background: #0d4a05; }
   body {
     cursor: grab;
     touch-action: none;
@@ -15,15 +15,27 @@
     overscroll-behavior: none;
   }
   body:active { cursor: grabbing; }
-  canvas { display: block; touch-action: none; }
+  #bg, #fall {
+    position: fixed;
+    top: 0;
+    left: 0;
+    display: block;
+    touch-action: none;
+  }
+  #bg { z-index: 0; }
+  #fall { z-index: 1; }
 </style>
 </head>
 <body>
+<canvas id="bg"></canvas>
 <canvas id="fall"></canvas>
 <script>
 (function () {
   'use strict';
 
+  var BG_COLOR = '#0d4a05';
+  var bg = document.getElementById('bg');
+  var bctx = bg.getContext('2d');
   var canvas = document.getElementById('fall');
   var ctx = canvas.getContext('2d');
   var W = 0, H = 0, DPR = 1;
@@ -121,6 +133,16 @@
     canvas.style.width = W + 'px';
     canvas.style.height = H + 'px';
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    // 背景层：单独一块画布铺底色，之后要做渐变或动态背景就在这里改
+    bg.width = canvas.width;
+    bg.height = canvas.height;
+    bg.style.width = W + 'px';
+    bg.style.height = H + 'px';
+    bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    bctx.fillStyle = BG_COLOR;
+    bctx.fillRect(0, 0, W, H);
+
     updateScale();
     // 窗口尺寸变了，按比例把已有花瓣摊到新画布上，否则会挤在一角
     if (prevW && prevH && petals.length) {
