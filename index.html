@@ -64,8 +64,14 @@
   var simTex = [], simFbo = [];
   var simCur = 0, simPre = 1, simNxt = 2;
   var simType = 0;
+  var simFilter = 0;
   var simDrop = { x: 0.5, y: 0.5, amt: 0, r: 0.022 };
   var lastPX = -1, lastPY = -1;
+  var holdT = 0.3;          // 按住不动的累计时间，决定坑能压多深
+  var SIM_STEPS = 2.5;      // 每帧模拟几步，直接决定波扩开的速度
+  var SIM_DAMP = 0.99;  // 每步的衰减，步数多了要往 1 靠
+  var SIM_DROP_R = 0.02; // 水滴半径
+  var SIM_DROP_SIGN = -1; // -1 = 手指压下去（凹），+1 = 往上顶（凸）
 
   var SIM_VS = [
     'attribute vec2 aPos;',
@@ -86,6 +92,11 @@
     'uniform float uDamp;',
     'uniform vec3 uDrop;',
     'uniform float uDropR;',
+    'uniform vec3 uD0;',
+    'uniform vec3 uD1;',
+    'uniform vec3 uD2;',
+    'uniform vec3 uD3;',
+    'uniform vec3 uD4;',
     'void main() {',
     '  float l = texture2D(uCurr, vUv + vec2(-uTexel.x, 0.0)).r;',
     '  float r = texture2D(uCurr, vUv + vec2( uTexel.x, 0.0)).r;',
@@ -95,6 +106,11 @@
     '  float h = (l + r + u + d) * 0.5 - p;',
     '  vec2 dd = vUv - uDrop.xy;',
     '  h += exp(-dot(dd, dd) / (uDropR * uDropR)) * uDrop.z;',
+    '  vec2 e0 = vUv - uD0.xy; h += exp(-dot(e0, e0) / (uDropR * uDropR)) * uD0.z;',
+    '  vec2 e1 = vUv - uD1.xy; h += exp(-dot(e1, e1) / (uDropR * uDropR)) * uD1.z;',
+    '  vec2 e2 = vUv - uD2.xy; h += exp(-dot(e2, e2) / (uDropR * uDropR)) * uD2.z;',
+    '  vec2 e3 = vUv - uD3.xy; h += exp(-dot(e3, e3) / (uDropR * uDropR)) * uD3.z;',
+    '  vec2 e4 = vUv - uD4.xy; h += exp(-dot(e4, e4) / (uDropR * uDropR)) * uD4.z;',
     '  gl_FragColor = vec4(h * uDamp, 0.0, 0.0, 1.0);',
     '}'
   ].join('\n');
@@ -109,18 +125,19 @@
     'uniform sampler2D uHeight;',
     'uniform vec2 uTexel;',
     'void main() {',
-    '  float hl = texture2D(uHeight, vUv + vec2(-uTexel.x, 0.0)).r;',
-    '  float hr = texture2D(uHeight, vUv + vec2( uTexel.x, 0.0)).r;',
-    '  float hu = texture2D(uHeight, vUv + vec2(0.0,  uTexel.y)).r;',
-    '  float hd = texture2D(uHeight, vUv + vec2(0.0, -uTexel.y)).r;',
-    '  float gx = (hr - hl) * 30.0;',
-    '  float gy = (hu - hd) * 30.0;',
+    '  vec2 t = uTexel * 0.8;',
+    '  float h1 = texture2D(uHeight, vUv + vec2(-t.x, -t.y)).r;',
+    '  float h2 = texture2D(uHeight, vUv + vec2( t.x, -t.y)).r;',
+    '  float h3 = texture2D(uHeight, vUv + vec2(-t.x,  t.y)).r;',
+    '  float h4 = texture2D(uHeight, vUv + vec2( t.x,  t.y)).r;',
+    '  float gx = (h2 + h4 - h1 - h3) * 50.0;',
+    '  float gy = (h3 + h4 - h1 - h2) * 30.0;',
     '  vec3 N = normalize(vec3(-gx, -gy, 1.0));',
     '  float slope = length(vec2(gx, gy));',
-    '  float shade = 1.0 - 0.55 * (1.0 - exp(-slope * 0.9));',
+    '  float shade = 1.0 - 0.45 * (slope / (slope + 2.2));',
     '  vec3 L = normalize(vec3(-0.4, 0.7, 0.6));',
     '  float spec = pow(max(dot(N, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0), 48.0);',
-    '  vec3 col = vec3(shade) + vec3(spec * 0.18);',
+    '  vec3 col = vec3(shade) + vec3(spec * 0.08);',
     '  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);',
     '}'
   ].join('\n');
@@ -162,8 +179,8 @@
     for (i = 0; i < 3; i++) {
       var t = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, t);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, simFilter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, simFilter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, simW, simH, 0, gl.RGBA, simType, null);
@@ -192,6 +209,11 @@
       if (extF) simType = gl.FLOAT;
       else if (extH) simType = extH.HALF_FLOAT_OES;
       else return false;
+      if (gl.getExtension('OES_texture_float_linear') || gl.getExtension('OES_texture_half_float_linear')) {
+        simFilter = gl.LINEAR;
+      } else {
+        simFilter = gl.NEAREST;
+      }
 
       simProg = makeProgram(SIM_VS, SIM_FS);
       drawProg = makeProgram(SIM_VS, DRAW_FS);
@@ -207,6 +229,11 @@
       simU.damp = gl.getUniformLocation(simProg, 'uDamp');
       simU.drop = gl.getUniformLocation(simProg, 'uDrop');
       simU.dropR = gl.getUniformLocation(simProg, 'uDropR');
+      simU.d0 = gl.getUniformLocation(simProg, 'uD0');
+      simU.d1 = gl.getUniformLocation(simProg, 'uD1');
+      simU.d2 = gl.getUniformLocation(simProg, 'uD2');
+      simU.d3 = gl.getUniformLocation(simProg, 'uD3');
+      simU.d4 = gl.getUniformLocation(simProg, 'uD4');
       drawU.height = gl.getUniformLocation(drawProg, 'uHeight');
       drawU.texel = gl.getUniformLocation(drawProg, 'uTexel');
       return true;
@@ -230,8 +257,8 @@
     glCv.style.width = W + 'px';
     glCv.style.height = H + 'px';
     gl.viewport(0, 0, glCv.width, glCv.height);
-    simW = 256;
-    simH = Math.max(64, Math.min(512, Math.round(256 * H / Math.max(1, W))));
+    simW = 320;
+    simH = Math.max(64, Math.min(640, Math.round(320 * H / Math.max(1, W))));
     if (!makeSimTargets()) glOK = false;
   }
 
@@ -240,38 +267,68 @@
 
     // 指针移动就丢一滴，手停住不丢
     var dropAmt = 0, du = 0.5, dv = 0.5;
-    if (ptr.active) {
-      du = ptr.x / Math.max(1, W);
-      dv = 1 - ptr.y / Math.max(1, H);
+    du = ptr.x / Math.max(1, W);
+    dv = 1 - ptr.y / Math.max(1, H);
+    // 按住才起波，单纯悬停不产生波
+    if (ptr.down && ptr.active) {
       var moved = Math.hypot(ptr.x - lastPX, ptr.y - lastPY);
       if (lastPX >= 0 && moved > 0.6) {
-        dropAmt = Math.min(0.6, moved / 10) * 0.22;
+        // 拖着走：按移动距离注水
+        dropAmt = Math.min(0.6, moved / 10) * 0.16 * SIM_DROP_SIGN;
+        holdT = 0;
+      } else {
+        // 按住不动：持续往下压，坑会慢慢变深，约一秒到上限
+        holdT += dt;
+        dropAmt = Math.min(0.06, holdT * 0.06) * SIM_DROP_SIGN;
       }
-      lastPX = ptr.x;
-      lastPY = ptr.y;
+    } else {
+      holdT = 0;
     }
+    lastPX = ptr.x;
+    lastPY = ptr.y;
 
-    // 一步模拟：三张纹理轮转，避免读写同一张
-    gl.bindFramebuffer(gl.FRAMEBUFFER, simFbo[simNxt]);
+    // 每帧跑 SIM_STEPS 步：一步走一格，步数越多波扩得越快
     gl.viewport(0, 0, simW, simH);
     gl.useProgram(simProg);
     bindQuad(simProg);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, simTex[simCur]);
-    gl.uniform1i(simU.curr, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, simTex[simPre]);
-    gl.uniform1i(simU.prev, 1);
     gl.uniform2f(simU.texel, 1 / simW, 1 / simH);
-    gl.uniform1f(simU.damp, 0.988);
-    gl.uniform3f(simU.drop, du, dv, dropAmt);
-    gl.uniform1f(simU.dropR, 0.024);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.uniform1f(simU.damp, SIM_DAMP);
+    gl.uniform1f(simU.dropR, SIM_DROP_R);
 
-    var tmp = simPre;
-    simPre = simCur;
-    simCur = simNxt;
-    simNxt = tmp;
+    for (var s = 0; s < SIM_STEPS; s++) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, simFbo[simNxt]);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, simTex[simCur]);
+      gl.uniform1i(simU.curr, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, simTex[simPre]);
+      gl.uniform1i(simU.prev, 1);
+      gl.uniform3f(simU.drop, du, dv, s === 0 ? dropAmt : 0);
+      if (s === 0) {
+        var t2 = time;
+        var i2, u2, v2;
+        for (i2 = 0; i2 < 3; i2++) {
+          var st = STREAMS[i2];
+          u2 = (t2 * st.spd + st.ph) % 1;
+          v2 = st.y + 0.012 * Math.sin(t2 * 1.1 + i2 * 2.0);
+          var loc = i2 === 0 ? simU.d0 : (i2 === 1 ? simU.d1 : simU.d2);
+          gl.uniform3f(loc, u2, v2, st.amp * SIM_DROP_SIGN);
+        }
+        for (i2 = 0; i2 < 2; i2++) {
+          var ed = EDDIES[i2];
+          var a2 = t2 * ed.spd;
+          gl.uniform3f(i2 === 0 ? simU.d3 : simU.d4,
+            ed.x + ed.r * Math.cos(a2),
+            ed.y + ed.r * Math.sin(a2),
+            ed.amp * SIM_DROP_SIGN);
+        }
+      }
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      var tmp = simPre;
+      simPre = simCur;
+      simCur = simNxt;
+      simNxt = tmp;
+    }
 
     // 画到屏幕
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
