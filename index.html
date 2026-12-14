@@ -2,12 +2,20 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>
   html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; background: #fbfaf8; }
-  body { cursor: grab; }
+  body {
+    cursor: grab;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+    overscroll-behavior: none;
+  }
   body:active { cursor: grabbing; }
-  canvas { display: block; }
+  canvas { display: block; touch-action: none; }
 </style>
 </head>
 <body>
@@ -60,13 +68,21 @@
 
   var pool = [];
 
+  // 小屏按比例缩小花瓣，手机上一片不至于有屏幕那么宽
+  var SCALE = 1;
+
+  function updateScale() {
+    SCALE = Math.max(0.6, Math.min(1, W / 1200));
+  }
+
   function petalCount() {
-    return Math.max(200, Math.min(2400, Math.round(W * H / 875)));
+    // 花瓣面积随 SCALE 缩小，数量按 SCALE² 补回来，屏幕上看着一样密
+    return Math.max(150, Math.min(2400, Math.round(W * H / (875 * SCALE * SCALE))));
   }
 
   function makePetal(fromTop) {
     var im = pool[Math.floor(Math.random() * pool.length)];
-    var size = rnd(15, 44);
+    var size = rnd(15, 44) * SCALE;
     return {
       img: im,
       x: rnd(-0.06, 1.06) * W,
@@ -99,12 +115,13 @@
     var prevW = W, prevH = H;
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     W = window.innerWidth;
-    H = window.innerHeight;
+    H = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
     canvas.width = Math.round(W * DPR);
     canvas.height = Math.round(H * DPR);
     canvas.style.width = W + 'px';
     canvas.style.height = H + 'px';
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    updateScale();
     // 窗口尺寸变了，按比例把已有花瓣摊到新画布上，否则会挤在一角
     if (prevW && prevH && petals.length) {
       var rx = W / prevW, ry = H / prevH;
@@ -298,6 +315,24 @@
   window.addEventListener('pointerleave', onLeave, { passive: true });
   window.addEventListener('pointerout', onLeave, { passive: true });
   window.addEventListener('blur', onUp);
+
+  // 手机上把浏览器自己的滚动、下拉刷新、双击缩放、长按菜单都关掉，
+  // 否则手势会被系统抢走，pointermove 中途就被 cancel 了
+  document.addEventListener('touchmove', function (e) {
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
+  canvas.addEventListener('touchstart', function (e) {
+    if (e.touches.length > 1 && e.cancelable) e.preventDefault();
+  }, { passive: false });
+  document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () {
+      if (!started) return;
+      resize();
+      draw();
+    });
+  }
 
   loadSprites(boot);
 })();
