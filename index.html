@@ -24,6 +24,7 @@
 <body>
 <canvas id="gl"></canvas>
 <canvas id="fall"></canvas>
+<audio id="bgm" src="assets/bgm.mp3" loop preload="auto"></audio>
 <script>
 (function () {
   'use strict';
@@ -38,7 +39,7 @@
   var time = 0, lastFrame = 0, started = false;
   var showPetals = !/nopetals/.test(location.search);
   var ptr = { x: 0, y: 0, t: 0, vx: 0, vy: 0, speed: 0, active: false, down: false, touch: false, moved: false };
-  var GUST_R = 200, ptrWake = 0, holdT = 0;
+  var GUST_R = 1000, ptrWake = 0, holdT = 0;
   var SCALE = 1, W2 = 0, H2 = 0;
 
   function rnd(a, b) { return a + Math.random() * (b - a); }
@@ -198,12 +199,13 @@
     }
     var damp = Math.exp(-5.5 * dt);
     var R = GUST_R * (ptr.touch ? 1.3 : 1);
-    var boost = ptr.touch ? 1.9 : 1;
+    var boost = ptr.touch ? 1.2 : 1;
     var R2 = R * R;
 
     for (var i = 0; i < petals.length; i++) {
       var p = petals[i];
       var sway = Math.sin(time * p.swayFreq + p.phase);
+      if (p.gustT > 0) p.gustT -= dt;
       // 只有还在动的时候才翻；定住的花瓣相位不再变
       if (p.state !== 'stone') p.flutter += p.flutterSpeed * dt;
 
@@ -217,6 +219,10 @@
         p.x += (wind * p.wf * 0.8 + sway * p.swayAmp) * dt;
         p.y += p.vy * 0.55 * (0.8 + 0.3 * Math.sin(time * 0.8 + p.phase)) * dt;
         p.angle += p.spin * dt * 1.4;
+        if (p.x > W - p.size && !(p.gustT > 0)) {
+          p.x = W - p.size;
+          if (p.gvx > 0) p.gvx = 0;
+        }
         p.airT -= dt;
         if (p.airT <= 0) {
           var si = stoneAt(p.x, p.y);
@@ -234,7 +240,8 @@
         if (si2 >= 0 && stoneLoad(si2) < MAX_PER_STONE) {
           startSettle(p, si2);       // 朝石心滑进去
         } else if (p.x > W - p.size) {
-          p.state = 'exit';           // 继续往右滑，滑出屏幕再重生
+          if (p.gustT > 0) p.state = 'exit';
+          else { p.x = W - p.size; p.gvx = 0; }
         }
       } else if (p.state === 'exit') {
         p.x += 150 * dt;
@@ -268,7 +275,8 @@
           var d = Math.sqrt(d2) + 0.0001;
           var fall = 1 - d / R;
           fall *= fall;
-          var f2 = 1350 * fall * gust * boost;
+          var f2 = 700 * fall * gust * boost;
+          p.gustT = 0.6;
           p.gvx += (dirX + (dx / d) * 3) * f2 * dt;
           p.gvy += (dirY + (dy / d) * 3) * f2 * dt * 0.7;
           if (p.state === 'stone') p.state = 'water';
@@ -330,7 +338,7 @@
   var HTEX = [], HFBO = [], hCur = 0, hPre = 1, hNxt = 2;
   var H_STEPS = 2, H_DAMP = 0.88, H_R = 0.01, H_SIGN = -1;
   var dropPX = -1, dropPY = -1, holdT2 = 0;
-  var FVEL_DISS = 0.69, FDYE_DISS = 0.35, FCURLAMT = 3.0, FPRESSURE_ITER = 20;
+  var FVEL_DISS = 0.69, FDYE_DISS = 0.22, FCURLAMT = 3.0, FPRESSURE_ITER = 20;
 
   if (gl) {
     var extF = gl.getExtension('OES_texture_float');
@@ -430,7 +438,9 @@
     '  if (uMode < 0.5) {',
     '    gl_FragColor = vec4(mix(from, vec2(uU,0.0), e), 0.0, 1.0);',
     '  } else {',
-    '    float pat = 0.5 + 0.5*sin(vUv.y*90.0 + uT*0.8)*sin(vUv.y*37.0 - uT*0.35);',
+    '    float n1 = sin(vUv.y*90.0 + uT*0.8) * sin(vUv.y*37.0 - uT*0.35);',
+    '    float gate = smoothstep(0.15, 0.55, 0.5 + 0.5*sin(vUv.y*11.0 - uT*1.1));',
+    '    float pat = (0.5 + 0.5*n1) * gate;',
     '    float fade = smoothstep(1.0, 0.96, vUv.x);',
     '    gl_FragColor = vec4(mix(from.x, pat, e)*fade, 0.0, 0.0, 1.0);',
     '  }',
@@ -492,7 +502,7 @@
     '  if (b.z <= 0.0) return col;',
     '  vec2 p = uv - b.xy; p.x *= uAspect;',
     '  float r = length(p), rr = pebbleR(p, b);',
-    '  if (r < rr) col = vec3(1.0);',
+    '  if (r < rr) col = vec3(0.62);',
     '  float e = 1.0 - smoothstep(0.0008, 0.0022, abs(r-rr));',
     '  return mix(col, vec3(0.62), e*0.85);',
     '}',
@@ -509,7 +519,10 @@
     '  // 折射：隔着水面看河流',
     '  vec2 refr = vUv + N.xy * 0.045;',
     '  float d = clamp(texture2D(uDye, refr).r, 0.0, 1.0);',
-    '  vec3 col = vec3(1.0 - pow(d, 0.65) * 0.62);',
+    '  float ink = smoothstep(0.10, 0.9, d);',
+    '  ink *= smoothstep(0.0, 0.005, vUv.x);',
+    '  vec3 col = vec3(1.0 - ink * 0.99);',
+    '  col -= vec3(clamp(abs(gx) * 0.030, 0.0, 0.10));',
     '',
     '  // 焦散',
     '  float c1 = pow(clamp(1.0 - abs(gx * 0.55), 0.0, 1.0), 9.0);',
@@ -831,6 +844,16 @@
   // ================= 输入 =================
   function toLocal(e) {
     return { x: e.clientX, y: e.clientY };
+  }
+
+  var bgm = document.getElementById('bgm');
+  if (bgm) {
+    bgm.volume = 0.6;
+    var startBgm = function () {
+      if (bgm.paused) bgm.play().catch(function () {});
+      window.removeEventListener('pointerdown', startBgm);
+    };
+    window.addEventListener('pointerdown', startBgm);
   }
 
   function onDown(e) {
