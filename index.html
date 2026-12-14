@@ -291,8 +291,8 @@
 
   // 按下就炸一下：轻点也能看到花瓣散开，不用先学会"按住拖"
   function burst(x, y) {
-    var R = GUST_R * (ptr.touch ? 1.35 : 1);
-    var power = ptr.touch ? 1500 : 900;
+    var R = GUST_R * (ptr.touch ? 0.8 : 1);
+    var power = ptr.touch ? 1000 : 900;
     for (var i = 0; i < petals.length; i++) {
       var p = petals[i];
       var dx = p.x - x;
