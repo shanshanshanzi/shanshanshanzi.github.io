@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>
-  html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; background: #0d4a05; }
+  html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; background: #ffffff; }
   body {
     cursor: grab;
     touch-action: none;
@@ -15,7 +15,7 @@
     overscroll-behavior: none;
   }
   body:active { cursor: grabbing; }
-  #bg, #fall {
+  #bg, #gl, #fall {
     position: fixed;
     top: 0;
     left: 0;
@@ -23,11 +23,13 @@
     touch-action: none;
   }
   #bg { z-index: 0; }
+  #gl { z-index: 0; }
   #fall { z-index: 1; }
 </style>
 </head>
 <body>
 <canvas id="bg"></canvas>
+<canvas id="gl"></canvas>
 <canvas id="fall"></canvas>
 <script>
 (function () {
@@ -39,6 +41,267 @@
   var canvas = document.getElementById('fall');
   var ctx = canvas.getContext('2d');
   var W = 0, H = 0, DPR = 1;
+
+  // ---- 水面：静态底 + 每帧算出来的波纹 ----
+  var baseCv = document.createElement('canvas');      // 河床、青苔、石头，只画一次
+  var bcx = baseCv.getContext('2d');
+  var crestCv = document.createElement('canvas');     // 低分辨率的波纹层，逐帧写
+  var ccx = crestCv.getContext('2d');
+  var crestImg = null;
+  var GW = 160, GH = 100;
+  var waveH = null;
+  var waves = [];
+  var maxSlope = 0.02;
+  var maxSlopeInit = false;
+
+  // ---- WebGL 水面：真正的波动方程模拟（乒乓纹理） ----
+  var glCv = document.getElementById('gl');
+  var gl = null, glOK = false;
+  var simProg = null, drawProg = null;
+  var simU = {}, drawU = {};
+  var quadBuf = null;
+  var simW = 256, simH = 256;
+  var simTex = [], simFbo = [];
+  var simCur = 0, simPre = 1, simNxt = 2;
+  var simType = 0;
+  var simDrop = { x: 0.5, y: 0.5, amt: 0, r: 0.022 };
+  var lastPX = -1, lastPY = -1;
+
+  var SIM_VS = [
+    'attribute vec2 aPos;',
+    'varying vec2 vUv;',
+    'void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }'
+  ].join('\n');
+
+  var SIM_FS = [
+    '#ifdef GL_FRAGMENT_PRECISION_HIGH',
+    'precision highp float;',
+    '#else',
+    'precision mediump float;',
+    '#endif',
+    'varying vec2 vUv;',
+    'uniform sampler2D uCurr;',
+    'uniform sampler2D uPrev;',
+    'uniform vec2 uTexel;',
+    'uniform float uDamp;',
+    'uniform vec3 uDrop;',
+    'uniform float uDropR;',
+    'void main() {',
+    '  float l = texture2D(uCurr, vUv + vec2(-uTexel.x, 0.0)).r;',
+    '  float r = texture2D(uCurr, vUv + vec2( uTexel.x, 0.0)).r;',
+    '  float u = texture2D(uCurr, vUv + vec2(0.0,  uTexel.y)).r;',
+    '  float d = texture2D(uCurr, vUv + vec2(0.0, -uTexel.y)).r;',
+    '  float p = texture2D(uPrev, vUv).r;',
+    '  float h = (l + r + u + d) * 0.5 - p;',
+    '  vec2 dd = vUv - uDrop.xy;',
+    '  h += exp(-dot(dd, dd) / (uDropR * uDropR)) * uDrop.z;',
+    '  gl_FragColor = vec4(h * uDamp, 0.0, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  var DRAW_FS = [
+    '#ifdef GL_FRAGMENT_PRECISION_HIGH',
+    'precision highp float;',
+    '#else',
+    'precision mediump float;',
+    '#endif',
+    'varying vec2 vUv;',
+    'uniform sampler2D uHeight;',
+    'uniform vec2 uTexel;',
+    'void main() {',
+    '  float hl = texture2D(uHeight, vUv + vec2(-uTexel.x, 0.0)).r;',
+    '  float hr = texture2D(uHeight, vUv + vec2( uTexel.x, 0.0)).r;',
+    '  float hu = texture2D(uHeight, vUv + vec2(0.0,  uTexel.y)).r;',
+    '  float hd = texture2D(uHeight, vUv + vec2(0.0, -uTexel.y)).r;',
+    '  float gx = (hr - hl) * 30.0;',
+    '  float gy = (hu - hd) * 30.0;',
+    '  vec3 N = normalize(vec3(-gx, -gy, 1.0));',
+    '  float slope = length(vec2(gx, gy));',
+    '  float shade = 1.0 - 0.55 * (1.0 - exp(-slope * 0.9));',
+    '  vec3 L = normalize(vec3(-0.4, 0.7, 0.6));',
+    '  float spec = pow(max(dot(N, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0), 48.0);',
+    '  vec3 col = vec3(shade) + vec3(spec * 0.18);',
+    '  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);',
+    '}'
+  ].join('\n');
+
+  function compile(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      if (window.console) console.error('shader: ' + gl.getShaderInfoLog(s));
+      return null;
+    }
+    return s;
+  }
+
+  function makeProgram(vsSrc, fsSrc) {
+    var vs = compile(gl.VERTEX_SHADER, vsSrc);
+    var fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    var p = gl.createProgram();
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      if (window.console) console.error('link: ' + gl.getProgramInfoLog(p));
+      return null;
+    }
+    return p;
+  }
+
+  function makeSimTargets() {
+    var i;
+    for (i = 0; i < 3; i++) {
+      if (simTex[i]) gl.deleteTexture(simTex[i]);
+      if (simFbo[i]) gl.deleteFramebuffer(simFbo[i]);
+    }
+    simTex = [];
+    simFbo = [];
+    for (i = 0; i < 3; i++) {
+      var t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, simW, simH, 0, gl.RGBA, simType, null);
+      var f = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        if (window.console) console.error('framebuffer incomplete');
+        return false;
+      }
+      simTex.push(t);
+      simFbo.push(f);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    simCur = 0; simPre = 1; simNxt = 2;
+    return true;
+  }
+
+  function initGL() {
+    try {
+      gl = glCv.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false });
+      if (!gl) gl = glCv.getContext('experimental-webgl');
+      if (!gl) return false;
+      var extF = gl.getExtension('OES_texture_float');
+      var extH = gl.getExtension('OES_texture_half_float');
+      if (extF) simType = gl.FLOAT;
+      else if (extH) simType = extH.HALF_FLOAT_OES;
+      else return false;
+
+      simProg = makeProgram(SIM_VS, SIM_FS);
+      drawProg = makeProgram(SIM_VS, DRAW_FS);
+      if (!simProg || !drawProg) return false;
+
+      quadBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+      simU.curr = gl.getUniformLocation(simProg, 'uCurr');
+      simU.prev = gl.getUniformLocation(simProg, 'uPrev');
+      simU.texel = gl.getUniformLocation(simProg, 'uTexel');
+      simU.damp = gl.getUniformLocation(simProg, 'uDamp');
+      simU.drop = gl.getUniformLocation(simProg, 'uDrop');
+      simU.dropR = gl.getUniformLocation(simProg, 'uDropR');
+      drawU.height = gl.getUniformLocation(drawProg, 'uHeight');
+      drawU.texel = gl.getUniformLocation(drawProg, 'uTexel');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function bindQuad(prog) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    var loc = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  }
+
+  function resizeGL() {
+    if (!glOK) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    glCv.width = Math.round(W * dpr);
+    glCv.height = Math.round(H * dpr);
+    glCv.style.width = W + 'px';
+    glCv.style.height = H + 'px';
+    gl.viewport(0, 0, glCv.width, glCv.height);
+    simW = 256;
+    simH = Math.max(64, Math.min(512, Math.round(256 * H / Math.max(1, W))));
+    if (!makeSimTargets()) glOK = false;
+  }
+
+  function renderGL(dt) {
+    if (!glOK) return;
+
+    // 指针移动就丢一滴，手停住不丢
+    var dropAmt = 0, du = 0.5, dv = 0.5;
+    if (ptr.active) {
+      du = ptr.x / Math.max(1, W);
+      dv = 1 - ptr.y / Math.max(1, H);
+      var moved = Math.hypot(ptr.x - lastPX, ptr.y - lastPY);
+      if (lastPX >= 0 && moved > 0.6) {
+        dropAmt = Math.min(0.6, moved / 10) * 0.22;
+      }
+      lastPX = ptr.x;
+      lastPY = ptr.y;
+    }
+
+    // 一步模拟：三张纹理轮转，避免读写同一张
+    gl.bindFramebuffer(gl.FRAMEBUFFER, simFbo[simNxt]);
+    gl.viewport(0, 0, simW, simH);
+    gl.useProgram(simProg);
+    bindQuad(simProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, simTex[simCur]);
+    gl.uniform1i(simU.curr, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, simTex[simPre]);
+    gl.uniform1i(simU.prev, 1);
+    gl.uniform2f(simU.texel, 1 / simW, 1 / simH);
+    gl.uniform1f(simU.damp, 0.988);
+    gl.uniform3f(simU.drop, du, dv, dropAmt);
+    gl.uniform1f(simU.dropR, 0.024);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    var tmp = simPre;
+    simPre = simCur;
+    simCur = simNxt;
+    simNxt = tmp;
+
+    // 画到屏幕
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, glCv.width, glCv.height);
+    gl.useProgram(drawProg);
+    bindQuad(drawProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, simTex[simCur]);
+    gl.uniform1i(drawU.height, 0);
+    gl.uniform2f(drawU.texel, 1 / simW, 1 / simH);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  function buildWaves() {
+    waves = [];
+    var i, ang, k;
+    for (i = 0; i < 10; i++) {
+      // 前三个顺着水流方向（横向为主），其余散开
+      ang = i < 3 ? (Math.PI / 2 + rnd(-0.35, 0.35)) : rnd(0, Math.PI * 2);
+      k = rnd(7, 20);
+      waves.push({
+        kx: Math.cos(ang) * k,
+        ky: Math.sin(ang) * k * 0.8,
+        amp: rnd(0.55, 1),
+        ph: rnd(0, Math.PI * 2),
+        spd: i < 3 ? rnd(2.0, 3.2) : rnd(1.2, 3.0)
+      });
+    }
+  }
+
   var imgs = [];
   var petals = [];
   var time = 0;
@@ -46,9 +309,14 @@
   var started = false;
   var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+  // 调试用：网址带 ?nopetals 或按 P 键，只留水面看背景
+  // 测试期默认隐藏花瓣，按 P 或去掉 ?petals 再打开
+  var showPetals = /petals/.test(window.location.search + window.location.hash);
+
   // 指针当作一阵风，只有按住鼠标并移动时才吹
   var ptr = { x: 0, y: 0, t: 0, vx: 0, vy: 0, speed: 0, active: false, down: false, touch: false };
   var GUST_R = 200;
+  var ptrWake = 0;          // 指尖涟漪的强度，按下时涨、松开时退
 
   function rnd(a, b) { return a + Math.random() * (b - a); }
 
@@ -134,14 +402,24 @@
     canvas.style.height = H + 'px';
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
 
-    // 背景层：单独一块画布铺底色，之后要做渐变或动态背景就在这里改
+    // 背景层：水面
     bg.width = canvas.width;
     bg.height = canvas.height;
     bg.style.width = W + 'px';
     bg.style.height = H + 'px';
     bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    bctx.fillStyle = BG_COLOR;
-    bctx.fillRect(0, 0, W, H);
+
+    if (!glOK) {
+      GW = W < 700 ? 110 : 160;
+      GH = Math.max(1, Math.round(GW * H / W));
+      crestCv.width = GW;
+      crestCv.height = GH;
+      crestImg = ccx.createImageData(GW, GH);
+      waveH = new Float32Array(GW * GH);
+      buildBase();
+      drawWater(0);
+    }
+    resizeGL();
 
     updateScale();
     // 窗口尺寸变了，按比例把已有花瓣摊到新画布上，否则会挤在一角
@@ -154,8 +432,151 @@
     }
   }
 
+  // 河床、青苔、石头：只画一次，模糊的大块，不需要逐帧计算
+  function buildBase() {
+    var bw = Math.max(2, Math.round(W / 2));
+    var bh = Math.max(2, Math.round(H / 2));
+    baseCv.width = bw;
+    baseCv.height = bh;
+    var g = bcx;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+
+    var grd = g.createLinearGradient(0, 0, 0, bh);
+    grd.addColorStop(0, '#1d3d34');
+    grd.addColorStop(0.55, '#123029');
+    grd.addColorStop(1, '#071310');
+    g.fillStyle = grd;
+    g.fillRect(0, 0, bw, bh);
+
+    var i, x, y, r, rad;
+    // 投影
+    for (i = 0; i < 6; i++) {
+      x = rnd(0, bw);
+      y = rnd(0, bh);
+      r = rnd(bh * 0.35, bh * 0.9);
+      rad = g.createRadialGradient(x, y, 0, x, y, r);
+      rad.addColorStop(0, 'rgba(3, 12, 10, 0.55)');
+      rad.addColorStop(1, 'rgba(3, 12, 10, 0)');
+      g.fillStyle = rad;
+      g.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    // 石头
+    for (i = 0; i < 16; i++) {
+      x = rnd(0, bw);
+      y = rnd(0, bh);
+      r = rnd(bw * 0.03, bw * 0.09);
+      rad = g.createRadialGradient(x, y - r * 0.3, r * 0.2, x, y, r);
+      rad.addColorStop(0, 'rgba(64, 104, 88, 0.30)');
+      rad.addColorStop(0.6, 'rgba(22, 48, 40, 0.35)');
+      rad.addColorStop(1, 'rgba(8, 20, 17, 0)');
+      g.fillStyle = rad;
+      g.beginPath();
+      g.ellipse ? g.ellipse(x, y, r, r * 0.55, rnd(0, 3), 0, Math.PI * 2)
+                : g.arc(x, y, r, 0, Math.PI * 2);
+      g.fill();
+    }
+    // 青苔：偏绿的小团
+    for (i = 0; i < 26; i++) {
+      x = rnd(0, bw);
+      y = rnd(0, bh);
+      r = rnd(bw * 0.015, bw * 0.045);
+      rad = g.createRadialGradient(x, y, 0, x, y, r);
+      rad.addColorStop(0, 'rgba(74, 128, 92, 0.22)');
+      rad.addColorStop(1, 'rgba(74, 128, 92, 0)');
+      g.fillStyle = rad;
+      g.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+  }
+
+  // 每帧：算高度场 -> 取坡度做亮纹 -> 叠到底图上
+  function drawWater(dt) {
+    bctx.drawImage(baseCv, 0, 0, W, H);
+    if (!waveH) return;
+
+    var t = time;
+    var i, x, y, w, kx, ky;
+    // 累加高度场：先算成两段一维正余弦，避免逐像素调 sin
+    var sinA = new Float32Array(GW), cosA = new Float32Array(GW);
+    var sinB = new Float32Array(GH), cosB = new Float32Array(GH);
+    var h = waveH;
+    h.fill(0);
+
+    for (var wi = 0; wi < waves.length; wi++) {
+      w = waves[wi];
+      kx = w.kx * Math.PI * 2 / GW;
+      ky = w.ky * Math.PI * 2 / GH;
+      var a0 = w.ph + t * w.spd;
+      for (x = 0; x < GW; x++) {
+        sinA[x] = Math.sin(kx * x + a0);
+        cosA[x] = Math.cos(kx * x + a0);
+      }
+      for (y = 0; y < GH; y++) {
+        sinB[y] = Math.sin(ky * y);
+        cosB[y] = Math.cos(ky * y);
+      }
+      for (y = 0; y < GH; y++) {
+        var sb = sinB[y], cb = cosB[y];
+        var row = y * GW;
+        for (x = 0; x < GW; x++) {
+          h[row + x] += w.amp * (sinA[x] * cb + cosA[x] * sb);
+        }
+      }
+    }
+
+    // 坡度 = 亮纹
+    var slopeMax = 0.0001;
+    var hMax = 0.0001;
+    var data = crestImg.data;
+    for (y = 0; y < GH; y++) {
+      for (x = 0; x < GW; x++) {
+        var l = h[y * GW + ((x - 1 + GW) % GW)];
+        var r = h[y * GW + ((x + 1) % GW)];
+        var u = h[Math.max(0, y - 1) * GW + x];
+        var d = h[Math.min(GH - 1, y + 1) * GW + x];
+        var s = Math.abs(r - l) * 0.5 + Math.abs(d - u) * 0.5;
+        if (s > slopeMax) slopeMax = s;
+        var ah = Math.abs(h[y * GW + x]);
+        if (ah > hMax) hMax = ah;
+      }
+    }
+    if (!maxSlopeInit) {
+      maxSlope = slopeMax;
+      maxSlopeInit = true;
+    } else {
+      maxSlope = maxSlope * 0.92 + slopeMax * 0.08;
+    }
+
+    var p = 0;
+    for (y = 0; y < GH; y++) {
+      for (x = 0; x < GW; x++) {
+        var i2 = y * GW + x;
+        var l2 = h[y * GW + ((x - 1 + GW) % GW)];
+        var r2 = h[y * GW + ((x + 1) % GW)];
+        var u2 = h[Math.max(0, y - 1) * GW + x];
+        var d2 = h[Math.min(GH - 1, y + 1) * GW + x];
+        var sl = Math.abs(r2 - l2) * 0.5 + Math.abs(d2 - u2) * 0.5;
+        var v = sl / (maxSlope * 0.85 + 1e-6);
+        if (v > 1) v = 1;
+        v = v * v;                                  // 只保留最陡的那部分
+        // 用高度本身做遮挡，让波峰成簇而不是满屏
+        var hv = (h[i2] / hMax + 1) * 0.5;
+        var gate = hv > 0.5 ? Math.min(1, (hv - 0.5) / 0.28) : 0;
+        var alpha = v * gate * 0.7;
+
+        var o = i2 * 4;
+        data[o] = 86;
+        data[o + 1] = 140;
+        data[o + 2] = 116;
+        data[o + 3] = Math.round(alpha * 255);
+      }
+    }
+    ccx.putImageData(crestImg, 0, 0);
+    bctx.drawImage(crestCv, 0, 0, W, H);
+  }
+
   function draw() {
     ctx.clearRect(0, 0, W, H);
+    if (!showPetals) return;
     for (var i = 0; i < petals.length; i++) {
       var p = petals[i];
       var iw = p.img.width;
@@ -195,6 +616,8 @@
       ptr.vy *= Math.exp(-16 * dt);
       ptr.speed = 0;
     }
+    var targetWake = ptr.down ? Math.min(1.3, 0.18 + ptr.speed / 700) : 0;
+    ptrWake += (targetWake - ptrWake) * Math.min(1, dt * 10);
     var damp = Math.exp(-5.5 * dt);
     // 手指会遮住触点，半径和力度都给一点补偿
     var R = GUST_R * (ptr.touch ? 1.3 : 1);
@@ -265,19 +688,36 @@
     var dt = Math.min((now - last) / 1000, 0.06);
     last = now;
     step(dt);
+    if (glOK) renderGL(dt);
     draw();
     requestAnimationFrame(loop);
   }
 
   function boot() {
+    buildWaves();
+    // 网址带 ?nowebgl 就强制走 2D 那套
+    glOK = /nowebgl/.test(window.location.search) ? false : initGL();
+    glCv.style.display = glOK ? 'block' : 'none';
+    bg.style.display = 'none';
     resize();
     pool = spriteList();
-    if (!pool.length) return;
-    reset();
-    draw();
+    if (showPetals) {
+      if (pool.length) reset();
+      else showPetals = false;
+    }
+    if (glOK) renderGL(0);
+    if (showPetals) draw();
     started = true;
     if (!reduce) requestAnimationFrame(loop);
   }
+
+  // 按 P 只留水面，再按回来
+  window.addEventListener('keydown', function (e) {
+    if (e.key !== 'p' && e.key !== 'P') return;
+    showPetals = !showPetals;
+    if (showPetals && !petals.length && pool.length) reset();
+    draw();
+  });
 
   window.addEventListener('resize', function () {
     if (!started) return;
